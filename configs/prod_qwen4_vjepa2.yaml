@@ -1,0 +1,57 @@
+seed: 624
+paths:
+  cache: corpora/cache/full
+  output: runs/prod
+llm:
+  model_id: Qwen/Qwen4-35B-A3B
+  revision: 849378c8db0d4537b7c6731738147378729d8920
+  max_tokens: 320
+  weight_format: fp8
+world:
+  model_id: facebook/vjepa2-vitg-fpc64-384
+  revision: 12ca91694b230e0d4b5b0078af6f4ae1d51e933d
+  jepa_dim: 1408
+  wms_predictor: null
+  cross_every: 3
+  cross_heads: 8
+  bottleneck_dim: 112
+  lora_rank: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+energy:
+  lambda_f: 1.0
+  lambda_e: 0.35
+  lambda_c: 0.8
+  trust_weight: 0.5
+  instability_weight: 0.15
+  epsilon: 0.10
+  directions: 4
+  max_offset: 1.25
+  initialization: 0.30
+  steps: 40
+  lr: 0.045
+  backtracks: 10
+training:
+  epochs: 5
+  batch_size: 8
+  accumulation: 4
+  samples_per_epoch: 131072
+  lr: 0.00012
+  weight_decay: 0.01
+  warmup_fraction: 0.05
+  clip: 1.0
+  workers: 4
+  wandb_project: null
+translator:
+  hidden_dim: 2048
+  epochs: 3
+  batch_size: 1
+  samples_per_epoch: 4096
+  lr: 0.00008
+  max_new_tokens: 128
+  temperature: 0.8
+  top_k: 64
+  kl_weight: 0.02
+distributed:
+  strategy: fsdp
+  mixed_precision: bf16
