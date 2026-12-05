@@ -1,0 +1,4 @@
+-r requirements.txt
+fastapi==0.165.1
+uvicorn==0.55.0
+matplotlib==3.11.2

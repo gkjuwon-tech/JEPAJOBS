@@ -26,7 +26,7 @@ class WorldTransitionSample:
 
 
 class UnifiedDataset(Dataset):
-    def __init__(self, root, split, expected_dim=None, cached_groups=8):
+    def __init__(self, root, split, expected_dim=None, cached_groups=8, preload=False):
         self.root = Path(root)
         if cached_groups < 1 or split not in ("train", "validation"):
             raise ValueError(f"Invalid cache capacity or split: {cached_groups}, {split!r}")
@@ -76,6 +76,11 @@ class UnifiedDataset(Dataset):
         if not total:
             raise ValueError(f"{self.root}: split {split!r} has no rows")
 
+        if preload:
+            self.capacity = len(self.groups)
+            for group_id in range(len(self.groups)):
+                self._read_group(group_id)
+
     def __len__(self):
         return self.ends[-1]
 
@@ -88,6 +93,16 @@ class UnifiedDataset(Dataset):
         path, row_group, indices, domain = self.groups[group_id]
         from_index = self.ends[group_id - 1] if group_id else 0
         row_id = int(indices[index - from_index])
+        columns = self._read_group(group_id)
+        if columns["domain"][row_id] != domain:
+            raise ValueError(f"{path}: manifest domain {domain} differs from row {row_id}")
+        vectors = [torch.from_numpy(columns[key][row_id].copy())
+                   for key in ("state_vec", "action_vec", "next_state_vec")]
+        return WorldTransitionSample(columns["domain_prompt"][row_id], *vectors,
+                                     columns["friction_target"][row_id], columns["retention_target"][row_id], domain)
+
+    def _read_group(self, group_id):
+        path, row_group, _, _ = self.groups[group_id]
         if group_id not in self.cache:
             with pq.ParquetFile(path) as source:
                 table = source.read_row_group(row_group).combine_chunks()
@@ -102,23 +117,22 @@ class UnifiedDataset(Dataset):
                 self.cache.popitem(last=False)
         columns = self.cache[group_id]
         self.cache.move_to_end(group_id)
-        if columns["domain"][row_id] != domain:
-            raise ValueError(f"{path}: manifest domain {domain} differs from row {row_id}")
-        vectors = [torch.from_numpy(columns[key][row_id].copy())
-                   for key in ("state_vec", "action_vec", "next_state_vec")]
-        return WorldTransitionSample(columns["domain_prompt"][row_id], *vectors,
-                                     columns["friction_target"][row_id], columns["retention_target"][row_id], domain)
+        return columns
 
 
 class WeightedDomainSampler(Sampler[int]):
     """Generate one reproducible global stream for Accelerate to partition across ranks."""
 
-    def __init__(self, dataset, samples, seed, weights=None):
+    def __init__(self, dataset, samples, seed, weights=None, cover_first_epoch=False):
         if samples < 1:
             raise ValueError("samples must be positive")
         self.samples = samples
         self.seed = seed
         self.epoch = 0
+        self.cover_first_epoch = cover_first_epoch
+        self.dataset_size = len(dataset)
+        if cover_first_epoch and samples < self.dataset_size:
+            raise ValueError("First-epoch coverage needs at least one sample per training transition")
         self.domains = tuple(dataset.domain_ranges)
         self.ranges = tuple(dataset.domain_ranges[name] for name in self.domains)
         weights = weights if weights is not None else dict.fromkeys(self.domains, 1.0)
@@ -133,11 +147,16 @@ class WeightedDomainSampler(Sampler[int]):
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(self.seed + self.epoch)
-        choices = torch.multinomial(self.probabilities, self.samples, replacement=True, generator=generator)
+        coverage = self.dataset_size if self.epoch == 0 and self.cover_first_epoch else 0
+        remaining = self.samples - coverage
+        choices = torch.multinomial(self.probabilities, remaining, replacement=True, generator=generator) if remaining else torch.empty(0, dtype=torch.long)
         indices = torch.empty_like(choices)
         for domain, (start, count) in enumerate(self.ranges):
             mask = choices == domain
             indices[mask] = torch.randint(start, start + count, (int(mask.sum()),), generator=generator)
+        if coverage:
+            indices = torch.cat((torch.arange(coverage), indices))
+            indices = indices[torch.randperm(self.samples, generator=generator)]
         return iter(indices.tolist())
 
     def __len__(self):

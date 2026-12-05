@@ -20,6 +20,7 @@ from data.preprocess_traces import DOMAIN_PROMPTS, DOMAINS
 from data.unified_dataset import UnifiedDataset, WeightedDomainSampler, collate_fn
 from models.conditioner import Condition, FrozenLanguageModel
 from models.energy_field import JEPAJobsWorldModel
+from training_ops import budget_exit, phase_record, select_checkpoint, validate_world
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "mvp_gemma4_vjepa2.yaml"
@@ -62,6 +63,9 @@ def get_accelerator(cfg, accumulation, wrap_predictor=True):
         raise ValueError("Launch the FSDP2 config with torchrun and at least two GPUs")
     if accelerator.device.type == "cuda" and precision == "bf16" and not torch.cuda.is_bf16_supported():
         raise ValueError(f"{accelerator.device}: bfloat16 is not supported by the selected GPU")
+    if accelerator.device.type == "cuda" and cfg["distributed"].get("tf32", False):
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.allow_tf32 = True
     set_seed(int(cfg["seed"]))
     if project:
         accelerator.init_trackers(project, config=cfg)
@@ -74,10 +78,10 @@ def llm_dtype(device, precision):
     return {"no": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[precision]
 
 
-def load_data(cfg, accelerator, batch_size, samples, validation_cap):
+def load_data(cfg, accelerator, batch_size, samples, validation_cap, cover_first_epoch=False):
     root, training = cfg["paths"]["cache"], cfg["training"]
     dim = int(cfg["world"]["jepa_dim"])
-    train = UnifiedDataset(root, "train", expected_dim=dim)
+    train = UnifiedDataset(root, "train", expected_dim=dim, preload=training.get("preload_cache", False))
     validation = UnifiedDataset(root, "validation", expected_dim=dim)
     expected_model = cfg["world"]["model_id"]
     cache_revision = train.parameters.get("revision")
@@ -88,9 +92,9 @@ def load_data(cfg, accelerator, batch_size, samples, validation_cap):
     per_step = batch_size * accelerator.num_processes
     if samples < per_step or samples % per_step:
         raise ValueError(f"samples_per_epoch={samples} must be divisible by global microbatch {per_step}")
-    sampler = WeightedDomainSampler(train, samples, cfg["seed"], training.get("domain_weights"))
+    sampler = WeightedDomainSampler(train, samples, cfg["seed"], training.get("domain_weights"), cover_first_epoch)
     options = {"batch_size": batch_size, "num_workers": int(training["workers"]), "collate_fn": collate_fn,
-               "pin_memory": accelerator.device.type == "cuda"}
+               "pin_memory": accelerator.device.type == "cuda", "persistent_workers": int(training["workers"]) > 0}
     if validation_cap < 1:
         raise ValueError("validation_samples must be positive")
     if len(validation) > validation_cap:
@@ -269,7 +273,7 @@ def train(args):
     accelerator = get_accelerator(cfg, int(train_cfg["accumulation"]))
     accelerator.print(f"Phase A on {accelerator.num_processes} ranks ({accelerator.device}, {accelerator.distributed_type})")
     loaders = load_data(cfg, accelerator, int(train_cfg["batch_size"]), int(train_cfg["samples_per_epoch"]),
-                        int(train_cfg.get("validation_samples", 512)))
+                        int(train_cfg.get("validation_samples", 512)), train_cfg.get("cover_first_epoch", False))
     train_loader, val_loader, sampler, fingerprint = loaders
     llm = FrozenLanguageModel.load(cfg["llm"], accelerator.device, llm_dtype(accelerator.device, accelerator.mixed_precision))
     condition = llm.encode(list(DOMAIN_PROMPTS.values()))
@@ -285,23 +289,45 @@ def train(args):
     output = Path(cfg["paths"]["output"]) / "world"
     contract = progress_contract(cfg, "world", fingerprint, accelerator)
     start = resume_epoch(accelerator, args.resume, contract)
+    live = bool(cfg.get("execution"))
+    if live and not start:
+        model.eval()
+        baseline = validate_world(accelerator, model, val_loader, condition, cfg)
+        if accelerator.is_main_process:
+            phase_record(cfg, "a", {"epoch": 0, "train_steps": 0, **baseline})
     for epoch in range(start, epochs):
         sampler.set_epoch(epoch)
         train_loader.set_epoch(epoch)
         model.train()
         training_total = torch.zeros((), device=accelerator.device)
+        updates = 0
+        optimizer_updates = 0
         for batch in train_loader:
             with accelerator.accumulate(model), accelerator.autocast():
                 metrics = world_batch(model, batch, condition)
                 optimization_step(accelerator, model, optimizer, scheduler, metrics, float(train_cfg["clip"]))
             training_total += metrics["loss"].detach()
+            updates += 1
+            if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+                optimizer_updates += 1
+            if accelerator.sync_gradients and budget_exit(accelerator):
+                break
         model.eval()
         val = validate_metrics(accelerator, val_loader, lambda batch: world_batch(model, batch, condition))
-        val["train/loss"] = float(accelerator.reduce(training_total / len(train_loader), reduction="mean"))
+        if live:
+            val.update(validate_world(accelerator, model, val_loader, condition, cfg))
+        val["train/loss"] = float(accelerator.reduce(training_total / updates, reduction="mean"))
         val["train/lr"] = float(scheduler.get_last_lr()[0])
         accelerator.print(json.dumps({"epoch": epoch + 1, **val}))
         accelerator.log(val, step=epoch + 1)
         save_epoch(accelerator, model, output, cfg, "world", epoch + 1, contract)
+        if live and accelerator.is_main_process:
+            best = select_checkpoint(cfg, "a", output / f"state-{epoch + 1}" / "model.pt",
+                                     val["validation/prediction"], {"epoch": epoch + 1}, minimize=True)
+            phase_record(cfg, "a", {"epoch": epoch + 1, "train_steps": updates, "optimizer_updates": optimizer_updates, "best": best, **val})
+        if budget_exit(accelerator):
+            accelerator.print("Phase A reached its cooperative validation and checkpoint deadline")
+            break
     accelerator.end_training()
 
 

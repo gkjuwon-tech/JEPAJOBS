@@ -310,7 +310,7 @@ class JEPAJobsWorldModel(nn.Module):
                  + cfg["trust_weight"] * trust + cfg["instability_weight"] * instability)
         return EnergyTerms(total, friction, empowerment, compression, trust, instability)
 
-    def roll_idea_ball(self, condition, state=None, domains=None, seed=0, steps=None):
+    def roll_idea_ball(self, condition, state=None, domains=None, seed=0, steps=None, on_step=None):
         if self.training:
             raise ValueError("Switch the world model to eval mode before running the latent planner")
         if torch.is_inference_mode_enabled():
@@ -335,7 +335,19 @@ class JEPAJobsWorldModel(nn.Module):
                 baseline = self.energy(state, z, condition, domains, anchor, perturbations)
             if not torch.isfinite(baseline.energy).all():
                 raise ValueError("Initial planning energy is non-finite")
-            history = [{"step": 0, "accepted": True, **baseline.values()}]
+            history = []
+
+            def record(step, accepted):
+                with torch.no_grad():
+                    offsets = (z - anchor.unsqueeze(1)).abs()
+                    point = {"step": step, "accepted": accepted, **baseline.values(),
+                             "z_rms": float(z.square().mean().sqrt()),
+                             "clamped_fraction": float((offsets >= float(cfg["max_offset"]) - 1e-5).float().mean())}
+                history.append(point)
+                if on_step is not None:
+                    on_step(point)
+
+            record(0, True)
             for step in range(1, steps + 1):
                 optimizer.zero_grad(set_to_none=True)
                 score = self.energy(state, z, condition, domains, anchor, perturbations)
@@ -361,5 +373,5 @@ class JEPAJobsWorldModel(nn.Module):
                         z.copy_(origin)
                         for group in optimizer.param_groups:
                             group["lr"] *= 0.5
-                    history.append({"step": step, "accepted": accepted, **baseline.values()})
+                    record(step, accepted)
             return Plan(z.detach(), history, domains.detach())

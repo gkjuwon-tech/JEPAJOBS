@@ -154,16 +154,19 @@ class RoundTripConsistencyLoss(nn.Module):
             result[valid] = F.cosine_similarity(observed, target[valid], dim=-1)
         return result
 
-    def forward(self, translator, prefixes, soft, z, kl_weight, generator):
+    def compare(self, translator, prefixes, soft, z, generator):
         if len(prefixes) != z.size(0) or soft.size(0) != z.size(0):
             raise ValueError("Round-trip batch sizes do not match")
-        sampled = []
-        baseline = []
+        sampled, baseline = [], []
         for index, prefix in enumerate(prefixes):
             sampled.append(translator.generate(prefix, soft[index:index + 1], generator=generator, sample=True))
             baseline.append(translator.generate(prefix, soft[index:index + 1]))
         score = self.similarities([record.text for record in sampled], z)
         reference = self.similarities([record.text for record in baseline], z)
+        return sampled, score, reference
+
+    def forward(self, translator, prefixes, soft, z, kl_weight, generator, include_text=False):
+        sampled, score, reference = self.compare(translator, prefixes, soft, z, generator)
         # d E[1-cos]/d theta = E[(cos_baseline-cos_sample)*d log p(sample)/d theta].
         losses, kls = [], []
         for index, (prefix, response) in enumerate(zip(prefixes, sampled, strict=True)):
@@ -171,6 +174,9 @@ class RoundTripConsistencyLoss(nn.Module):
             losses.append((reference[index] - score[index]) * probability)
             kls.append(kl)
         kl = torch.stack(kls).mean()
-        return {"loss": torch.stack(losses).mean() + kl_weight * kl,
-                "distance": (1 - score).mean(), "cosine": score.mean(),
-                "baseline_cosine": reference.mean(), "kl": kl}
+        metrics = {"loss": torch.stack(losses).mean() + kl_weight * kl,
+                   "distance": (1 - score).mean(), "cosine": score.mean(),
+                   "baseline_cosine": reference.mean(), "kl": kl}
+        if include_text:
+            metrics["responses"] = [record.text for record in sampled]
+        return metrics

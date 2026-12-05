@@ -56,9 +56,9 @@ class IdeationEngine:
             decoder.max_new_tokens = max_new_tokens
         return cls(language, world, projector, decoder)
 
-    def run(self, prompt, seed, compare_baseline=False):
+    def run(self, prompt, seed, compare_baseline=False, on_step=None):
         condition = self.llm.encode([prompt])
-        result = self.world.roll_idea_ball(condition, seed=seed)
+        result = self.world.roll_idea_ball(condition, seed=seed, on_step=on_step)
         with torch.no_grad():
             idea = self.decoder.generate(self.decoder.translation_prefix(), self.projector(result.z)).text
             if not idea:
